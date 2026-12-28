@@ -26,6 +26,8 @@ internal object VpmEngines : ApiConfig.ModuleEngineBridge {
         ApiConfig.get().setModuleEngineBridge(this)
     }
 
+    override fun findModuleSource(key: String): SourceBean? = VpmRuntime.registeredSource(key)
+
     private val normalizing = ThreadLocal.withInitial { false }
 
     override fun normalizeConfig(content: String, sourceUrl: String): String? {
@@ -40,7 +42,7 @@ internal object VpmEngines : ApiConfig.ModuleEngineBridge {
 
     private fun normalizeInner(content: String, sourceUrl: String): String? {
         for ((id, engine, loader) in VpmRuntime.engineSnapshot()) {
-            val normalized = runCatching {
+            val normalized: String? = runCatching {
                 ModuleCalls.call(loader) { engine.normalizeConfig(content, sourceUrl) }
             }.onFailure { VpmRuntime.log(id, "normalizeConfig 异常：${it.javaClass.simpleName}") }
                 .getOrNull()
@@ -59,14 +61,30 @@ internal object VpmEngines : ApiConfig.ModuleEngineBridge {
             sourceBean.jar,
             languageOf(sourceBean.api),
         )
+        if (sourceBean.key.startsWith("module:")) {
+            val moduleId = sourceBean.key.removePrefix("module:").substringBefore(':')
+            val record = VpmRuntime.recordFor(moduleId)
+            if (record != null && record.enabled) {
+                val created = runCatching {
+                    val pair = VpmRuntime.engineOf(moduleId) ?: return@runCatching null
+                    ModuleCalls.call<Spider?>(pair.second) { pair.first.create(request) }
+                }.onFailure { VpmRuntime.log(moduleId, "module source create 异常：${it.javaClass.simpleName}") }
+                    .getOrNull()
+                if (created != null) {
+                    created.siteKey = sourceBean.key
+                    runCatching { created.init(App.getInstance(), sourceBean.ext) }
+                    return created
+                }
+            }
+        }
         for ((id, engine, loader) in VpmRuntime.enabledEngines()) {
             val supported = runCatching {
-                ModuleCalls.call(loader) { engine.supports(request) }
+                ModuleCalls.call<Boolean>(loader) { engine.supports(request) == true }
             }.onFailure { VpmRuntime.log(id, "supports 异常：${it.javaClass.simpleName}") }
                 .getOrDefault(false)
             if (!supported) continue
             val spider = runCatching {
-                ModuleCalls.call(loader) { engine.create(request) }
+                ModuleCalls.call<Spider?>(loader) { engine.create(request) }
             }.onFailure { VpmRuntime.log(id, "create 异常：${it.javaClass.simpleName}") }
                 .getOrNull() ?: continue
             spider.siteKey = sourceBean.key
@@ -136,9 +154,9 @@ internal object VpmEngines : ApiConfig.ModuleEngineBridge {
 
     /** ModuleSource 落到现有站源体系的稳定 key。 */
     fun sourceKey(source: ModuleSource): String =
-        "vpm_" + sanitize(source.moduleId) + "_" + sanitize(source.instanceId)
+        "module:${source.moduleId}:${source.instanceId}"
 
-    fun sourceKeyPrefix(moduleId: String): String = "vpm_" + sanitize(moduleId) + "_"
+    fun sourceKeyPrefix(moduleId: String): String = "module:$moduleId:"
 
     private fun sanitize(value: String): String =
         value.replace(Regex("[^A-Za-z0-9_]"), "_")

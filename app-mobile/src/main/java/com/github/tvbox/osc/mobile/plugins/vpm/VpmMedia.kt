@@ -30,27 +30,27 @@ internal object VpmMedia {
 
     private val cache = LinkedHashMap<String, Entry>()
 
-    fun sourceKey(moduleId: String): String = "vpm_media_" + sanitize(moduleId)
+    fun sourceKey(moduleId: String): String = "vpm_media_$moduleId"
 
     fun isMediaSource(key: String): Boolean = key.startsWith("vpm_media_")
 
-    fun sanitize(value: String): String = value.replace(Regex("[^A-Za-z0-9_]"), "_")
-
     /** 合成站源注册（hide=1 隐藏于站源列表，changeable=0 不可切换为首页源）。 */
+    fun sourceBean(moduleId: String, moduleName: String): SourceBean = SourceBean().apply {
+        key = sourceKey(moduleId)
+        name = moduleName.ifBlank { moduleId }
+        api = "vpm-media://$moduleId"
+        ext = moduleId
+        type = 3
+        setSearchable(0)
+        setQuickSearch(0)
+        setFilterable(0)
+        setChangeable(0)
+        hide = 1
+    }
+
     fun registerSource(moduleId: String, moduleName: String) {
         runCatching {
-            ApiConfig.get().putModuleSource(SourceBean().apply {
-                key = sourceKey(moduleId)
-                name = moduleName.ifBlank { moduleId }
-                api = "vpm-media://$moduleId"
-                ext = moduleId
-                type = 3
-                setSearchable(0)
-                setQuickSearch(0)
-                setFilterable(0)
-                setChangeable(0)
-                hide = 1
-            })
+            ApiConfig.get().putModuleSource(sourceBean(moduleId, moduleName))
         }.onFailure { VpmRuntime.log(moduleId, "媒体站源注册失败：${it.javaClass.simpleName}") }
     }
 
@@ -63,9 +63,16 @@ internal object VpmMedia {
      * 存缓存并经桥打开详情。校验失败抛 IllegalArgumentException，
      * 由 PageHost.openMedia 转为 message 提示，不拖垮页面。
      */
-    fun open(moduleId: String, moduleName: String, media: ModuleMedia) {
+    fun open(moduleId: String, moduleName: String, media: ModuleMedia, opener: android.content.Context? = null) {
+        if (VpmReadingMedia.open(moduleId, moduleName, media, opener)) return
         val chars = estimateChars(media)
         require(chars <= MAX_ITEM_CHARS) { "推送影片文本超过 4M 字符限制" }
+        cacheMedia(moduleId, media, chars)
+        registerSource(moduleId, moduleName)
+        VpmUiBridge.requestOpenDetail(sourceKey(moduleId), media.id, media.title, media.poster)
+    }
+
+    private fun cacheMedia(moduleId: String, media: ModuleMedia, chars: Int) {
         synchronized(cache) {
             cache.remove(cacheKey(moduleId, media.id))
             cache[cacheKey(moduleId, media.id)] = Entry(moduleId, media, chars)
@@ -77,8 +84,23 @@ internal object VpmMedia {
                 iterator.remove()
             }
         }
-        registerSource(moduleId, moduleName)
-        VpmUiBridge.requestOpenDetail(sourceKey(moduleId), media.id, media.title, media.poster)
+    }
+
+    /** 宿主阅读扩展按章节取正文、音频或图片列表。 */
+    fun resolveReading(
+        moduleId: String,
+        media: ModuleMedia,
+        lineName: String,
+        episode: ModuleEpisode,
+    ): JSONObject {
+        val entry = VpmRuntime.entryFor(moduleId)
+            ?: throw IllegalStateException("阅读模块未启用")
+        val resolver = runCatching { entry.media() }.getOrNull()
+            ?: throw IllegalStateException("模块不提供阅读内容解析")
+        return runCatching { resolver.resolve("", media.id, lineName, episode) }
+            .onFailure { VpmRuntime.log(moduleId, "reading resolve 异常：${it.javaClass.simpleName}") }
+            .getOrNull()?.let { JSONObject(it.toString()) }
+            ?: throw IllegalStateException("阅读章节解析为空")
     }
 
     fun spiderFor(sourceBean: SourceBean): Spider? {
@@ -117,10 +139,9 @@ internal object VpmMedia {
         val media = runCatching { resolver.restore("", mediaId) }
             .onFailure { VpmRuntime.log(moduleId, "media restore 异常：${it.javaClass.simpleName}") }
             .getOrNull() ?: return null
-        if (estimateChars(media) > MAX_ITEM_CHARS) return null
-        synchronized(cache) {
-            cache[cacheKey(moduleId, media.id)] = Entry(moduleId, media, estimateChars(media))
-        }
+        val chars = estimateChars(media)
+        if (chars > MAX_ITEM_CHARS || media.id != mediaId) return null
+        cacheMedia(moduleId, media, chars)
         return media
     }
 

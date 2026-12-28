@@ -1658,6 +1658,11 @@ public class ApiConfig {
         default Object[] proxyLocal(String protocol, Map<String, String> param) {
             return null;
         }
+
+        default SourceBean findModuleSource(String key) {
+            return null;
+        }
+
     }
 
     private Object[] proxyModule(String action, Map<String, String> param) {
@@ -1674,7 +1679,6 @@ public class ApiConfig {
     }
 
     private volatile ModuleEngineBridge moduleEngineBridge;
-
     public void setModuleEngineBridge(ModuleEngineBridge bridge) {
         this.moduleEngineBridge = bridge;
     }
@@ -2111,6 +2115,18 @@ public class ApiConfig {
     public SourceBean getSource(String key) {
         SourceBean moduleSource = moduleSourceList.get(key);
         if (moduleSource != null) return moduleSource;
+        // ApiConfig can be constructed before Hawk is initialized by MobileApp.
+        // Keep the VPM registration available even when the first lookup occurs early.
+        try {
+            if (moduleEngineBridge != null) {
+                SourceBean registered = moduleEngineBridge.findModuleSource(key);
+                if (registered != null) {
+                    moduleSourceList.put(key, registered);
+                    return registered;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         if (!sourceBeanList.containsKey(key)) {
             if ("push_agent".equals(key) || "push_fallback".equals(key)) {
                 SourceBean sourceBean = new SourceBean();

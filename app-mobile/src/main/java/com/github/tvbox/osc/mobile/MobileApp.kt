@@ -54,10 +54,10 @@ class MobileApp : App() {
         if (ReleaseIntegrity.failure != null) return
         if (!ReleaseIntegrity.initialize(this)) return
         ExecutionGuard.install { ReleaseIntegrity.requireCapability(it) }
-        // VPM 模块运行时与 koreplugin 并行，初始化只读注册表，不主动加载模块入口。
-        runCatching { com.github.tvbox.osc.mobile.plugins.vpm.VpmRuntime.init(this) }
-            .onFailure { Log.e("MobileApp", "vpm runtime init failed", it) }
+        com.github.tvbox.osc.mobile.plugins.vpm.VpmRuntime.installDetailCapture()
         if (!com.github.tvbox.osc.mobile.bootstrap.CapabilityBootstrap.hasCapability("ui")) {
+            runCatching { com.github.tvbox.osc.mobile.plugins.vpm.VpmRuntime.init(this) }
+                .onFailure { Log.e("MobileApp", "vpm runtime init failed", it) }
             // The installer shares appearance preferences with the optional UI.
             Hawk.init(this).build()
             return
@@ -69,6 +69,10 @@ class MobileApp : App() {
             .onFailure { Log.e("WebViewBoot", "provider init failed", it) }
         com.github.tvbox.osc.mobile.bootstrap.CapabilityBootstrap.mountAssets(this)
         super.onCreate()
+        // Hawk and the UI resources are ready before VPM reads its registry and
+        // registers module sources into ApiConfig.
+        runCatching { com.github.tvbox.osc.mobile.plugins.vpm.VpmRuntime.init(this) }
+            .onFailure { Log.e("MobileApp", "vpm runtime init failed", it) }
     }
 
     private val appScope by lazy { CoroutineScope(SupervisorJob() + Dispatchers.IO) }

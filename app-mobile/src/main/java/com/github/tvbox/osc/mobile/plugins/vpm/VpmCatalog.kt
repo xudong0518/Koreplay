@@ -478,24 +478,45 @@ internal class VpmCatalog(private val moduleId: String) : CatalogHost {
             .put("description", item.optString("vod_content"))
             .put("doubanId", item.optString("vod_douban_id"))
         val lines = JSONArray()
-        val flags = item.optString("vod_play_from").split("$$$")
-        val urls = item.optString("vod_play_url").split("$$$")
-        for (i in flags.indices) {
-            val episodes = JSONArray()
-            val episodeText = urls.getOrElse(i) { "" }
-            if (episodeText.isNotBlank()) {
-                for (episode in episodeText.split("#")) {
-                    val name = episode.substringBefore("$").trim()
-                    if (name.isNotEmpty()) episodes.put(name)
+        val structured = item.optJSONArray("lines")
+        if (structured != null) {
+            for (i in 0 until structured.length()) {
+                val line = structured.optJSONObject(i) ?: continue
+                val episodes = JSONArray()
+                val source = line.optJSONArray("episodes") ?: JSONArray()
+                for (j in 0 until source.length()) {
+                    val episode = source.optJSONObject(j) ?: continue
+                    episodes.put(
+                        JSONObject()
+                            .put("name", episode.optString("name").ifBlank { episode.optString("title") })
+                            .put("url", episode.optString("url").ifBlank { episode.optString("id") })
+                            .put("danmaku", episode.optString("danmaku"))
+                            .put("lrc", episode.optString("lrc").ifBlank { episode.optString("lyric") })
+                    )
                 }
+                lines.put(JSONObject().put("name", line.optString("name")).put("episodes", episodes))
             }
-            lines.put(
-                JSONObject()
-                    .put("name", flags[i].trim())
-                    .put("episodes", episodes)
-            )
+        }
+        if (lines.length() == 0) {
+            val flags = item.optString("vod_play_from").split("$$$")
+            val urls = item.optString("vod_play_url").split("$$$")
+            for (i in flags.indices) {
+                val episodes = JSONArray()
+                val episodeText = urls.getOrElse(i) { "" }
+                if (episodeText.isNotBlank()) {
+                    for (episode in episodeText.split("#")) {
+                        val name = episode.substringBefore("$").trim()
+                        val url = episode.substringAfter("$", "").trim()
+                        if (name.isNotEmpty()) episodes.put(JSONObject().put("name", name).put("url", url))
+                    }
+                }
+                lines.put(JSONObject().put("name", flags[i].trim()).put("episodes", episodes))
+            }
         }
         detail.put("lines", lines)
+        for (key in listOf("mark", "initialEpisode", "startIndex", "lineIndex", "vod_player", "vod_extra")) {
+            if (item.has(key)) detail.put(key, item.opt(key))
+        }
         return detail
     }
 

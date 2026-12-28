@@ -26,6 +26,9 @@ extern "C" bool kpDecryptGcm(const unsigned char *key, int keyLength, const unsi
 // usable string, and the master is rebuilt from the certificate the running APK actually carries.
 namespace {
 
+static_assert(kp_guard::rsa::kMaxLimbs * 32 >= 4096);
+__attribute__((used, retain)) const char guardRsaCapability[] = "kp-guard-rsa4096-v1";
+
 // Fork builds use a different applicationId to coexist with the official app;
 // the expected package name is injected at build time (see CMakeLists.txt).
 #ifndef KOREPLAY_PACKAGE_NAME
@@ -393,7 +396,7 @@ bool analysisClean() {
 }
 
 bool verifyPluginSignature(JNIEnv *env, jbyteArray core, jbyteArray signature) {
-    if (kp_guard::modulusLength <= 0 || !core || !signature) return false;
+    if (kp_guard::modulusLength < 256 || kp_guard::modulusLength > kp_guard::rsa::kMaxLimbs * 4 || !core || !signature) return false;
     jsize coreLength = env->GetArrayLength(core);
     jsize signatureLength = env->GetArrayLength(signature);
     if (coreLength <= 0 || signatureLength != kp_guard::modulusLength) return false;

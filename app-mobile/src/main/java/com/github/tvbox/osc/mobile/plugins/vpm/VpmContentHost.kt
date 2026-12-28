@@ -60,6 +60,18 @@ internal class VpmContentHost(
     override fun detail(): JSONObject = VpmCatalog(rule.module()).detail(site(), id())
 
     override fun resolve(flag: String, episode: String): JSONObject {
+        val resolver = VpmRuntime.entryFor(rule.module())?.media()
+        if (resolver != null) {
+            val media = runCatching { resolver.restore(site(), id()) }.getOrNull()
+            val line = media?.lines?.firstOrNull { it.name == flag }
+            val selected = line?.episodes?.firstOrNull { it.resource == episode || it.id == episode }
+            if (media != null && line != null && selected != null) {
+                val resolved = resolver.resolve(flag, media.id, line.name, selected)
+                if (!resolved.has("parse")) resolved.put("parse", 0)
+                if (!resolved.has("jx")) resolved.put("jx", 0)
+                return resolved
+            }
+        }
         val source = ApiConfig.get().getSource(site())
             ?: throw IllegalArgumentException("站源不存在")
         val spider = ApiConfig.get().getCSP(source)
