@@ -15,7 +15,7 @@ import com.github.tvbox.osc.mobile.ui.theme.ThemeState
  * .vpm 文件打开/分享入口：文件管理器点开或其它应用分享 .vpm 时，
  * 直接进入模块管理页的验签与信任确认流程，不静默安装。
  */
-class VpmInstallActivity : ComponentActivity() {
+class VpmInstallActivity : ComponentActivity(), me.jessyan.autosize.internal.CancelAdapt {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         showManager(extractUri(intent))

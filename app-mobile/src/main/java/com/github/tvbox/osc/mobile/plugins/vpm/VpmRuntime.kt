@@ -14,6 +14,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
+import android.view.ContextThemeWrapper
 import android.view.View
 import androidx.activity.ComponentActivity
 import com.fongmi.vodplus.module.CrawlerEngine
@@ -36,6 +37,7 @@ import com.fongmi.vodplus.module.font.FontHost
 import com.fongmi.vodplus.module.settings.ConfigHost
 import com.fongmi.vodplus.module.settings.SettingsHost
 import com.github.tvbox.osc.api.ApiConfig
+import com.github.tvbox.osc.mobile.extension.ReadingPushes
 import java.io.File
 import java.io.IOException
 import java.lang.ref.WeakReference
@@ -103,6 +105,7 @@ class VpmPendingInstall internal constructor(
     internal val pack: ModulePackage,
     internal val stagedArchive: File,
     internal val previousVersionCode: Int,
+    internal val expectedRecord: VpmRuntime.Record?,
 )
 
 /**
@@ -167,6 +170,7 @@ object VpmRuntime {
 
     internal val fonts = VpmFonts()
     internal val settings = VpmSettings()
+    private val nativeLoaded = mutableSetOf<String>()
     private val records = LinkedHashMap<String, Record>()
 
     /**
@@ -206,15 +210,45 @@ object VpmRuntime {
     val originalHomeOnce: StateFlow<Boolean> = _originalHomeOnce.asStateFlow()
 
     /** 播放上报会话：sourceKey|itemId|reference -> 会话。 */
-    private val playbackSessions = ConcurrentHashMap<String, PlaybackSession>()
+    private data class PlaybackKey(val moduleId: String, val source: String, val item: String, val reference: String)
+    private class ActivePlayback(val session: PlaybackSession, var position: Long)
+    private val playbackSessions = mutableMapOf<PlaybackKey, ActivePlayback>()
 
     /** 独立页携带的详情上下文（插槽 sheet/page 的 DetailHost 与防递归 path）。 */
     internal class DetailContext(val detail: DetailHost?, val path: Set<String>)
 
     private val detailContexts = ConcurrentHashMap<String, DetailContext>()
 
+    internal class PendingContent(
+        val moduleId: String,
+        val handlerId: String,
+        val item: JSONObject,
+        val queue: List<JSONObject>,
+        val createdAt: Long,
+    )
+
+    private val pendingContents = LinkedHashMap<String, PendingContent>()
+
     @JvmStatic
     fun appContext(): Context = app
+
+
+    internal fun installDetailCapture() {
+        com.github.tvbox.osc.viewmodel.SourceViewModel.setDetailResponseListener { sourceKey, body ->
+            return@setDetailResponseListener captureDetail(sourceKey, body)
+        }
+    }
+
+    private fun captureDetail(sourceKey: String, body: String): Boolean {
+        return runCatching {
+            val root = JSONObject(body)
+            val item = root.optJSONArray("list")?.optJSONObject(0) ?: root
+            if (item.optString("site").isBlank()) item.put("site", sourceKey)
+            val matched = matchContent(item) != null
+            if (matched) mainHandler.post { openContent(app, item) }
+            matched
+        }.getOrDefault(false)
+    }
 
     @JvmStatic
     fun log(moduleId: String, message: String) {
@@ -232,9 +266,21 @@ object VpmRuntime {
     private fun registryFile(): File = File(root(), "registry.json")
     private fun moduleDir(record: Record): File = File(root(), "modules/${record.id}/${record.digest}")
     private fun dataDir(id: String): File = File(root(), "data/$id").apply { mkdirs() }
-    private fun processAbi(): String =
-        (if (Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) Build.SUPPORTED_64_BIT_ABIS
-        else Build.SUPPORTED_ABIS).firstOrNull() ?: "arm64-v8a"
+    internal fun processAbi(): String {
+        // Build.SUPPORTED_ABIS 是设备能力；转译环境里应用可能运行在另一 ABI。
+        val nativeDir = File(app.applicationInfo.nativeLibraryDir.orEmpty()).name
+        val installed = when (nativeDir) {
+            "arm64", "arm64-v8a" -> "arm64-v8a"
+            "arm", "armeabi-v7a" -> "armeabi-v7a"
+            "x86", "x86_64" -> nativeDir
+            else -> null
+        }
+        if (installed != null) return installed
+        return (if (Build.SUPPORTED_64_BIT_ABIS.isNotEmpty()) Build.SUPPORTED_64_BIT_ABIS
+        else Build.SUPPORTED_ABIS).firstOrNull()?.takeIf {
+            it in setOf("arm64-v8a", "armeabi-v7a", "x86", "x86_64")
+        } ?: "arm64-v8a"
+    }
 
     /** Application.onCreate 调用：读注册表、挂前后台计数。模块入口不在此主动加载。 */
     fun init(application: Application) {
@@ -242,12 +288,14 @@ object VpmRuntime {
             if (::app.isInitialized) return
             app = application.applicationContext
             VpmUiBridge.attach(app)
+            File(app.cacheDir, "vpm-install").listFiles()?.filter { it.name.startsWith("pending-") }?.forEach { it.delete() }
             loadRegistry()
             _defaultHomeId.value = hostPrefs().getString(KEY_DEFAULT_HOME, null)
                 ?.takeIf { records.containsKey(it) }
             enforceExclusiveLocked()
             publish()
             runCatching { VpmEngines.register() }
+            ReadingPushes.bridge = VpmReadingMedia
             runCatching { fonts.restoreCurrent() }
             refreshMediaSources()
             updateDynamicShortcut()
@@ -335,20 +383,25 @@ object VpmRuntime {
         runCatching {
             val array = JSONObject(file.readText(Charsets.UTF_8)).optJSONArray("modules") ?: JSONArray()
             for (i in 0 until array.length()) {
-                val item = array.getJSONObject(i)
-                val id = item.getString("id")
-                val digest = item.getString("digest")
-                val archive = File(root(), "modules/$id/$digest/module.vpm")
-                if (!archive.isFile) continue
-                val pack = ModulePackage(archive)
-                if (pack.manifest.id != id || pack.digest != digest) continue
-                records[id] = Record(
-                    manifest = pack.manifest,
-                    signer = pack.signer,
-                    digest = digest,
-                    enabled = item.optBoolean("enabled", true),
-                    installedVersionCode = item.optInt("installedVersionCode", pack.manifest.versionCode),
-                )
+                try {
+                    val item = array.getJSONObject(i)
+                    val id = item.getString("id")
+                    val digest = item.getString("digest")
+                    require(id.matches(Regex("[a-zA-Z0-9][a-zA-Z0-9._-]{1,95}")) && digest.matches(Regex("[0-9a-f]{64}")))
+                    val archive = File(root(), "modules/$id/$digest/module.vpm")
+                    if (!archive.isFile) continue
+                    val pack = ModulePackage(archive)
+                    if (pack.manifest.id != id || pack.digest != digest) continue
+                    records[id] = Record(
+                        manifest = pack.manifest,
+                        signer = pack.signer,
+                        digest = digest,
+                        enabled = item.optBoolean("enabled", true),
+                        installedVersionCode = item.optInt("installedVersionCode", pack.manifest.versionCode),
+                    )
+                } catch (error: Exception) {
+                    log("host", "跳过无效模块记录 $i：${error.javaClass.simpleName}")
+                }
             }
         }.onFailure { log("host", "注册表读取失败：${it.javaClass.simpleName}") }
     }
@@ -368,8 +421,8 @@ object VpmRuntime {
         val temp = File(file.parentFile, "registry.json.tmp")
         temp.writeText(JSONObject().put("modules", array).toString(), Charsets.UTF_8)
         if (!temp.renameTo(file)) {
-            file.writeText(temp.readText(Charsets.UTF_8), Charsets.UTF_8)
             temp.delete()
+            throw IOException("无法原子更新模块注册表")
         }
     }
 
@@ -486,6 +539,24 @@ object VpmRuntime {
 
     // ---- 安装事务 ----
 
+    private fun stageArchive(uri: Uri, staged: File, remaining: Long) {
+        app.contentResolver.openInputStream(uri)?.use { input ->
+            staged.outputStream().use { output ->
+                val buffer = ByteArray(64 * 1024)
+                var total = 0L
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    total += count
+                    if (total > remaining) throw IOException("安装暂存空间超过 512 MiB 限制")
+                    output.write(buffer, 0, count)
+                }
+            }
+        } ?: throw IOException("无法读取所选文件")
+    }
+
+    private val stagingLock = Any()
+
     /**
      * 复制并验签待安装包，不改变已安装状态。调用方在 IO 线程执行；
      * 首次安装或发布者迁移需经用户信任确认后再 [commitInstall]。
@@ -494,19 +565,10 @@ object VpmRuntime {
         val staging = File(app.cacheDir, "vpm-install").apply { mkdirs() }
         val staged = File(staging, "pending-${System.nanoTime()}.vpm")
         try {
-            app.contentResolver.openInputStream(uri)?.use { input ->
-                staged.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        total += count
-                        if (total > MAX_ARCHIVE_BYTES) throw IOException("模块包超过 512 MiB 限制")
-                        output.write(buffer, 0, count)
-                    }
-                }
-            } ?: throw IOException("无法读取所选文件")
+            synchronized(stagingLock) {
+                val used = staging.listFiles().orEmpty().sumOf { it.length() }
+                stageArchive(uri, staged, MAX_ARCHIVE_BYTES - used)
+            }
             staged.setReadOnly()
             val pack = ModulePackage(staged)
             val manifest = pack.manifest
@@ -557,6 +619,7 @@ object VpmRuntime {
                     signerChanged = existing != null && pack.signer != existing.signer,
                     pack = pack,
                     stagedArchive = staged,
+                    expectedRecord = existing,
                     previousVersionCode = existing?.manifest?.versionCode ?: 0,
                 )
             }
@@ -572,7 +635,7 @@ object VpmRuntime {
 
     /**
      * 原子切换到新版本：staging 解包完成后按 ID+摘要改名落位，失败保留旧版。
-     * 含原生库且旧实例已加载时，新版在下次启动生效（旧实例不强行替换）。
+     * 原生库无法在进程内可靠卸载，要求先停用并重启。
      */
     fun commitInstall(pending: VpmPendingInstall) {
         val manifest = pending.pack.manifest
@@ -580,6 +643,11 @@ object VpmRuntime {
         synchronized(lock) {
                 try {
                     val existing = records[manifest.id]
+                    // 确认框可能跨越其他安装或卸载。签名和版本绑定到准备时的不可变记录。
+                    check(existing === pending.expectedRecord) { "模块已发生变化，请重新选择安装包" }
+                    if (manifest.id in nativeLoaded) {
+                        throw IOException("模块已加载原生库，请停用并重启应用后再更新")
+                    }
                     if (existing != null && existing.enabled) {
                         conflictOf(manifest, excludeId = manifest.id)?.let { conflict ->
                             throw IllegalArgumentException(
@@ -590,16 +658,19 @@ object VpmRuntime {
                     if (!target.isDirectory) {
                         val stagingDir = File(root(), "modules/${manifest.id}/.staging-${pending.pack.digest}")
                         stagingDir.deleteRecursively()
-                        pending.pack.extract(stagingDir)
-                        val archiveCopy = File(stagingDir, "module.vpm")
-                        pending.stagedArchive.copyTo(archiveCopy, overwrite = true)
-                        archiveCopy.setReadOnly()
-                        target.parentFile?.mkdirs()
-                        if (!stagingDir.renameTo(target)) throw IOException("模块目录切换失败")
+                        try {
+                            pending.pack.extract(stagingDir)
+                            val archiveCopy = File(stagingDir, "module.vpm")
+                            pending.stagedArchive.copyTo(archiveCopy, overwrite = false)
+                            archiveCopy.setReadOnly()
+                            target.parentFile?.mkdirs()
+                            if (!stagingDir.renameTo(target)) throw IOException("模块目录切换失败")
+                        } finally {
+                            if (stagingDir.exists()) stagingDir.deleteRecursively()
+                        }
                     }
                     val wasLoaded = existing?.entry != null
-                    val nativeSwap = wasLoaded && manifest.files.keys.any { it.endsWith(".so") }
-                    if (existing != null && !nativeSwap) stopRecordLocked(existing, uninstall = false)
+                    val wasReady = existing?.ready == true
                     // 新装/停用状态更新与已启用模块冲突时保持停用，不抢占皮肤与内置类型。
                     var startEnabled = existing?.enabled ?: true
                     if (startEnabled) {
@@ -618,8 +689,33 @@ object VpmRuntime {
                         enabled = startEnabled,
                         installedVersionCode = existing?.installedVersionCode ?: 0,
                     )
+                    val startLifecycle = record.enabled && manifest.lifecycle && hostReady
+                    if (existing != null) stopRecordLocked(existing, uninstall = false)
+                    if (existing?.signer != record.signer) VpmProxy.forget(record.id)
                     records[manifest.id] = record
-                    saveRegistryLocked()
+                    try {
+                        if (record.enabled && manifest.entry.isNotEmpty() &&
+                            (startLifecycle || wasLoaded) && !ensureLoadedLocked(record)
+                        ) throw IOException("模块入口加载失败")
+                        saveRegistryLocked()
+                    } catch (failure: Exception) {
+                        runCatching { stopRecordLocked(record, uninstall = false) }
+                        if (existing == null) {
+                            records.remove(record.id)
+                        } else {
+                            records[record.id] = existing
+                            if (wasLoaded && ensureLoadedLocked(existing) && wasReady) {
+                                ModuleCalls.run(existing.id, "onEnable") { existing.entry?.onEnable() }
+                                dispatchReadyLocked(existing)
+                            }
+                        }
+                        if (existing?.digest != record.digest) target.deleteRecursively()
+                        publish()
+                        throw failure
+                    }
+                    target.parentFile?.listFiles()?.filter {
+                        it != target && it.name.matches(Regex("(?:[.]staging-)?[0-9a-f]{64}"))
+                    }?.forEach { it.deleteRecursively() }
                     log(manifest.id, "已安装 ${manifest.version}")
                     if (_defaultHomeId.value == manifest.id && !manifest.skin.exclusive()) {
                         clearDefaultHomeLocked()
@@ -627,7 +723,7 @@ object VpmRuntime {
                     refreshMediaSources()
                     updateDynamicShortcut()
                     VpmEvents.emit("modules")
-                    if (record.enabled && manifest.lifecycle && hostReady && !nativeSwap) {
+                    if (startLifecycle) {
                         if (ensureLoadedLocked(record)) {
                             dispatchInstallLocked(record, pending.previousVersionCode)
                             dispatchReadyLocked(record)
@@ -715,6 +811,7 @@ object VpmRuntime {
         record.enabled = enabled
         saveRegistryLocked()
         if (!enabled) {
+            closePlaybackLocked(id)
             if (record.entry != null) {
                 ModuleCalls.run(id, "onDisable") { record.entry?.onDisable() }
             }
@@ -731,10 +828,6 @@ object VpmRuntime {
             VpmEngines.releaseModule(id)
             VpmConfigStore.restore(id)
             fonts.onModuleGone(id)
-            playbackSessions.keys.removeAll { key ->
-                key.startsWith(VpmMedia.sourceKey(id) + "|") ||
-                    key.startsWith(VpmEngines.sourceKeyPrefix(id))
-            }
         } else if (record.manifest.lifecycle && hostReady) {
             if (ensureLoadedLocked(record)) {
                 dispatchInstallLocked(record, record.installedVersionCode)
@@ -775,6 +868,7 @@ object VpmRuntime {
     private fun stopRecordLocked(record: Record, uninstall: Boolean) {
         // 换包/卸载先断开 VPN 与代理、关闭浏览器会话，再派发入口清理。
         // 更新换包保留恢复许可与上次成功记录，卸载则全部遗忘。
+        closePlaybackLocked(record.id)
         runCatching { VpmVpnService.stop(record.id, clearRestore = uninstall) }
         if (uninstall) runCatching { VpmVpnPolicy.forget(record.id) }
         runCatching { VpmProxy.onModuleStopped(record) }
@@ -792,6 +886,7 @@ object VpmRuntime {
         dropEngineSnapshot(record.id)
         VpmEngines.releaseModule(record.id)
         if (uninstall) {
+            VpmProxy.forget(record.id)
             VpmConfigStore.restore(record.id)
             fonts.onModuleGone(record.id)
         }
@@ -837,6 +932,8 @@ object VpmRuntime {
             if (engine != null && loader != null) Triple(record.id, engine, loader) else null
         }
     }
+
+    internal fun recordFor(id: String): Record? = synchronized(lock) { records[id] }
 
     internal fun engineOf(id: String): Pair<CrawlerEngine, ClassLoader>? {
         val record = synchronized(lock) { records[id] } ?: return null
@@ -898,6 +995,7 @@ object VpmRuntime {
                 ModuleEntry::class.java.classLoader,
                 manifest.skin.bundled(),
             )
+            if (nativeDir.isDirectory) nativeLoaded.add(record.id)
             val entryClass = loader.loadClass(manifest.entry)
             val entry = entryClass.getDeclaredConstructor().newInstance() as ModuleEntry
             val environment = Environment(record, loader)
@@ -965,10 +1063,24 @@ object VpmRuntime {
 
     fun isDefaultHome(id: String): Boolean = _defaultHomeId.value == id
 
+    internal fun registeredSource(key: String): com.github.tvbox.osc.bean.SourceBean? {
+        if (VpmMedia.isMediaSource(key)) {
+            val moduleId = moduleIdForMediaKey(key) ?: return null
+            return VpmMedia.sourceBean(moduleId, manifestOf(moduleId)?.name.orEmpty())
+        }
+        val source = synchronized(lock) {
+            sources.values.firstOrNull { VpmEngines.sourceKey(it) == key || it.api == key }
+        } ?: return null
+        if (!isModuleEnabled(source.moduleId)) return null
+        return VpmEngines.toSourceBean(source)
+    }
+
     internal fun isModuleEnabled(id: String): Boolean =
         synchronized(lock) { records[id]?.enabled == true }
 
-    internal fun loaderOf(id: String): ClassLoader? =
+    /** 已加载模块的类加载器；ModuleCalls 派发回调时据此设置 TCCL。 */
+    @JvmStatic
+    fun loaderOf(id: String): ClassLoader? =
         synchronized(lock) { records[id]?.loader }
 
     internal fun manifestOf(id: String): ModuleManifest? =
@@ -1623,24 +1735,31 @@ object VpmRuntime {
             )
         }
         val intent = VpmPageActivity.intent(context, rule.module(), rule.route(), "")
-            .putExtra(VpmPageActivity.EXTRA_CONTENT, item.toString())
-            .putExtra(VpmPageActivity.EXTRA_CONTENT_HANDLER, rule.id())
-        if (queue.isNotEmpty()) {
-            val array = JSONArray()
-            var chars = 0
-            for (entry in queue.take(500)) {
-                val text = entry.toString()
-                if (chars + text.length > 400_000) break
-                chars += text.length
-                array.put(entry)
+        val token = java.util.UUID.randomUUID().toString()
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            pendingContents.entries.removeAll { now - it.value.createdAt > 5 * 60_000L }
+            while (pendingContents.size >= 16) {
+                pendingContents.remove(pendingContents.keys.firstOrNull() ?: break)
             }
-            intent.putExtra(VpmPageActivity.EXTRA_QUEUE, array.toString())
+            pendingContents[token] = PendingContent(rule.module(), rule.id(), item, queue.take(500), now)
         }
-        if (context !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        return runCatching { context.startActivity(intent) }
-            .onFailure { log(rule.module(), "打开内容页失败：${it.javaClass.simpleName}") }
+        intent.putExtra(VpmPageActivity.EXTRA_CONTENT_TOKEN, token)
+        val foreground = context as? Activity ?: runCatching {
+            com.github.tvbox.osc.base.App.getInstance().currentActivity
+        }.getOrNull()?.takeUnless { it.isFinishing || it.isDestroyed }
+        val target = foreground ?: context
+        if (target !is Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { target.startActivity(intent) }
+            .onFailure {
+                synchronized(lock) { pendingContents.remove(token) }
+                log(rule.module(), "打开内容页失败：${it.javaClass.simpleName}${it.message?.let { m -> ":$m" }.orEmpty()}")
+            }
             .isSuccess
     }
+
+    internal fun takeContent(token: String): PendingContent? =
+        synchronized(lock) { pendingContents.remove(token) }
 
     internal fun contentRule(moduleId: String, handlerId: String): ContentRule? =
         synchronized(lock) {
@@ -1661,31 +1780,79 @@ object VpmRuntime {
         itemId: String,
         reference: String,
         positionMs: Long,
-        paused: Boolean,
+        completed: Boolean,
         event: PlaybackSession.Event,
     ) {
         mainHandler.post {
             val (moduleId, instanceId) = moduleForSourceKey(sourceKey) ?: return@post
-            val key = "$sourceKey|$itemId|$reference"
-            var session = playbackSessions[key]
-            if (session == null) {
-                val engine = engineTriple(
-                    synchronized(lock) { records[moduleId] } ?: return@post
-                )?.second ?: return@post
-                session = runCatching { engine.playback(instanceId, itemId, reference) }
-                    .onFailure { log(moduleId, "playback() 异常：${it.javaClass.simpleName}") }
-                    .getOrNull() ?: return@post
-                playbackSessions[key] = session
-            }
-            val bound = session
-            ModuleCalls.run(moduleId, "playback.report") {
-                bound.report(event, positionMs, paused)
-            }
+            reportOnMain(moduleId, instanceId, sourceKey, itemId, reference, positionMs, completed, event)
+        }
+    }
+
+    /** 阅读扩展的章节/收听进度，直接绑定到来源模块的 playback 会话。 */
+    internal fun reportModulePlayback(
+        moduleId: String,
+        sessionKey: String,
+        itemId: String,
+        reference: String,
+        positionMs: Long,
+        completed: Boolean,
+        event: PlaybackSession.Event,
+    ) {
+        mainHandler.post {
+            reportOnMain(moduleId, "", sessionKey, itemId, reference, positionMs, completed, event)
+        }
+    }
+
+    private fun reportOnMain(
+        moduleId: String,
+        instanceId: String,
+        sessionKey: String,
+        itemId: String,
+        reference: String,
+        positionMs: Long,
+        completed: Boolean,
+        event: PlaybackSession.Event,
+    ) {
+        synchronized(lock) {
+            val key = PlaybackKey(moduleId, sessionKey, itemId, reference)
+            val existing = playbackSessions[key]
             if (event == PlaybackSession.Event.STOP) {
+                if (existing == null) return
                 playbackSessions.remove(key)
+                ModuleCalls.run(moduleId, "playback.stop") {
+                    existing.session.report(event, if (positionMs < 0) existing.position else positionMs, completed)
+                }
+            } else {
+                val active = existing ?: run {
+                    val record = records[moduleId] ?: return
+                    val engine = engineTriple(record)?.second ?: return
+                    val session = runCatching { engine.playback(instanceId, itemId, reference) }
+                        .onFailure { log(moduleId, "playback() 异常：${it.javaClass.simpleName}") }
+                        .getOrNull() ?: return
+                    ActivePlayback(session, positionMs).also {
+                        playbackSessions[key] = it
+                        ModuleCalls.run(moduleId, "playback.start") {
+                            session.report(PlaybackSession.Event.START, positionMs, false)
+                        }
+                    }
+                }
+                if (event == PlaybackSession.Event.PROGRESS) {
+                    active.position = positionMs
+                    ModuleCalls.run(moduleId, "playback.report") { active.session.report(event, positionMs, completed) }
+                }
             }
-            if (event != PlaybackSession.Event.PROGRESS) {
-                VpmEvents.emit("playback")
+        }
+        if (event != PlaybackSession.Event.PROGRESS) {
+            VpmEvents.emit("playback")
+        }
+    }
+
+    private fun closePlaybackLocked(moduleId: String) {
+        for (key in playbackSessions.keys.filter { it.moduleId == moduleId }) {
+            val active = playbackSessions.remove(key) ?: continue
+            ModuleCalls.run(moduleId, "playback.stop") {
+                active.session.report(PlaybackSession.Event.STOP, active.position, false)
             }
         }
     }
@@ -1697,7 +1864,7 @@ object VpmRuntime {
         }
         synchronized(lock) {
             val source = sources.values.firstOrNull {
-                VpmEngines.sourceKey(it) == sourceKey
+                VpmEngines.sourceKey(it) == sourceKey || it.api == sourceKey
             } ?: return null
             if (records[source.moduleId]?.enabled != true) return null
             return source.moduleId to source.instanceId
@@ -1731,20 +1898,24 @@ object VpmRuntime {
      * 非 bundled 模块返回 base。按 base Activity 缓存包装上下文。
      */
     fun moduleViewContext(id: String, base: Context): Context {
-        val record = synchronized(lock) { records[id] } ?: return base
-        if (!record.manifest.skin.bundled()) return base
+        // ModuleUi 组件要求 Material 主题，宿主 Activity 是 AppCompat 主题，统一包一层。
+        val themedBase = ContextThemeWrapper(
+            base, com.github.tvbox.osc.mobile.R.style.VpmModuleTheme,
+        )
+        val record = synchronized(lock) { records[id] } ?: return themedBase
+        if (!record.manifest.skin.bundled()) return themedBase
         synchronized(lock) {
             if (record.viewContextBase?.get() === base) {
                 record.viewContext?.let { return it }
             }
         }
-        entryFor(id) ?: return base
-        val loader = synchronized(lock) { record.loader } ?: return base
+        entryFor(id) ?: return themedBase
+        val loader = synchronized(lock) { record.loader } ?: return themedBase
         val dir = moduleDir(record)
         val created = runCatching {
-            ModuleContext(base, id, File(dir, "module.vpm"), dataDir(id), loader)
+            ModuleContext(themedBase, id, File(dir, "module.vpm"), dataDir(id), loader)
         }.onFailure { log(id, "bundled 上下文创建失败：${it.javaClass.simpleName}") }
-            .getOrNull() ?: return base
+            .getOrNull() ?: return themedBase
         synchronized(lock) {
             record.viewContextBase = WeakReference(base)
             record.viewContext = created
@@ -1928,7 +2099,7 @@ object VpmRuntime {
             if (!VpmRuntime.kindTokens(record.manifest).contains("proxy")) {
                 throw UnsupportedOperationException("模块未声明 proxy 能力")
             }
-            return VpmProxy.hostFor(record.id)
+            return VpmProxy.hostFor(record.id, record.signer)
         }
 
         /** SDK 12：仅恢复已有授权和用户明确允许的设备 VPN。 */
@@ -1990,10 +2161,11 @@ object VpmRuntime {
         }
 
         override fun removeSource(moduleId: String, instanceId: String) {
-            synchronized(VpmRuntime.lock) { VpmRuntime.sources.remove("$moduleId/$instanceId") }
-            val key = VpmEngines.sourceKey(
-                ModuleSource(moduleId, instanceId, "", "", "")
-            )
+            val key = synchronized(VpmRuntime.lock) {
+                val removed = VpmRuntime.sources.remove("$moduleId/$instanceId")
+                removed?.let(VpmEngines::sourceKey)
+                    ?: VpmEngines.sourceKey(ModuleSource(moduleId, instanceId, "", "", ""))
+            }
             runCatching { ApiConfig.get().removeModuleSource(key) }
             VpmEngines.releaseKey(key)
         }

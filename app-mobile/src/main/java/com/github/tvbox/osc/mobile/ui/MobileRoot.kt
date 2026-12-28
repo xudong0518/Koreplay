@@ -4,6 +4,7 @@ package com.github.tvbox.osc.mobile.ui
 
 import com.github.tvbox.osc.mobile.reading.data.site.SpecialKind
 import com.github.tvbox.osc.mobile.reading.data.site.SpecialSources
+import com.github.tvbox.osc.mobile.extension.ReadingPushes
 
 import com.github.tvbox.osc.mobile.ui.player.rememberFullscreenRotation
 import com.github.tvbox.osc.mobile.ui.adaptive.*
@@ -569,7 +570,9 @@ fun MobileRoot() {
     val dramaSourceRevision by com.github.tvbox.osc.mobile.data.shortdrama.ShortDramaRepository.sourceRevision.collectAsStateWithLifecycle()
     var sourceCatalogRevision by remember { mutableIntStateOf(0) }
     // 分类标记来自接口，也可由用户手动归类；无合格站源时不占主导航位置。
-    val readingRevision by SpecialSources.revision.collectAsStateWithLifecycle()
+    val specialRevision by SpecialSources.revision.collectAsStateWithLifecycle()
+    val readingPushRevision by ReadingPushes.revision.collectAsStateWithLifecycle()
+    val readingRevision = specialRevision + readingPushRevision
     val (specialSites, specialCatalog) = remember(
         homeState.sites, homeState.phase, configurationReady, activeApiUrl, nodeState,
         dramaSourceRevision, readingRevision, sourceCatalogRevision,
@@ -585,7 +588,7 @@ fun MobileRoot() {
     val browseVm: com.github.tvbox.osc.mobile.data.FolderBrowseViewModel = viewModel()
     val browseState by browseVm.state.collectAsStateWithLifecycle()
 
-    val navigationItems = Tab.all.map { entry ->
+    val navigationItems = (Tab.all + vpmTabEntries).map { entry ->
         val missing = !SpecialSources.hasSource(entry.key, specialCatalog)
         val available = !missing && runCatching { entry.extension?.visible() ?: true }.getOrDefault(false)
         NavigationItem(entry.key, entry.label, entry.icon, entry.activeIcon, available, when {
@@ -598,7 +601,7 @@ fun MobileRoot() {
         // VPM 固定「扩展」tab：有可用模块时才出现。
         NavigationItem(entry.key, entry.label, entry.icon, entry.activeIcon, available = true)
     } + com.github.tvbox.osc.mobile.ui.navigation.libraryNavigationItems()
-    val availableTabs = Tab.all.filter { tabEntry ->
+    val availableTabs = (Tab.all + vpmTabEntries).filter { tabEntry ->
         navigationItems.any { it.key == tabEntry.key && it.available } &&
             (!navigationConfig.enabled || tabEntry.key !in navigationConfig.hidden)
     }
@@ -606,7 +609,7 @@ fun MobileRoot() {
         if (configurationReady && !startupNavigationResolved) {
             startupNavigationResolved = true
             navigationItems.firstOrNull { it.action == null && it.key == startupNavigationKey && it.available && it.key !in navigationConfig.hidden }
-                ?.let { item -> Tab.all.firstOrNull { it.key == item.key }?.let { tab = it } }
+                ?.let { item -> availableTabs.firstOrNull { it.key == item.key }?.let { tab = it } }
         }
     }
     LaunchedEffect(navigationItems.map { it.key to it.available }, navigationConfig.hidden, navigationConfig.enabled, tab.key) {
@@ -1917,7 +1920,11 @@ fun MobileRoot() {
 
                             // VPM 固定扩展 tab：模块列表页
                             Tab.Extensions -> {
-                                com.github.tvbox.osc.mobile.plugins.vpm.VpmExtensionsScreen()
+                                Box(Modifier.fillMaxSize().tabContentPadding().padding(
+                                    bottom = if (shellLandscape) 0.dp else bottomInset ?: 76.dp,
+                                )) {
+                                    com.github.tvbox.osc.mobile.plugins.vpm.VpmExtensionsScreen()
+                                }
                             }
                             // 扩展插件登记的 tab
                             else -> {
