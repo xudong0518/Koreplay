@@ -597,9 +597,6 @@ fun MobileRoot() {
             missing -> "请在「特殊源归类」中添加${entry.label}源"
             else -> "请先启用对应插件功能"
         })
-    } + vpmTabEntries.map { entry ->
-        // VPM 固定「扩展」tab：有可用模块时才出现。
-        NavigationItem(entry.key, entry.label, entry.icon, entry.activeIcon, available = true)
     } + com.github.tvbox.osc.mobile.ui.navigation.libraryNavigationItems()
     val availableTabs = (Tab.all + vpmTabEntries).filter { tabEntry ->
         navigationItems.any { it.key == tabEntry.key && it.available } &&
