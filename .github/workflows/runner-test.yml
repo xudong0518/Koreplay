@@ -1,0 +1,17 @@
+name: Runner Test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: self-hosted
+    steps:
+      - name: Hello from self-hosted runner
+        run: |
+          echo "runner=$RUNNER_NAME os=$RUNNER_OS arch=$RUNNER_ARCH"
+          hostname
+          uname -a
+          nproc
+          free -h
+          df -h .
